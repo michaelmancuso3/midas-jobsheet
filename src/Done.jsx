@@ -1,5 +1,4 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
-import EmptyContainerPhoto from "./EmptyContainerPhoto.jsx";
 
 // ── CONFIG ────────────────────────────────────────────────────────────────────
 const SUPABASE_URL = "https://ektichcptphekmkhibde.supabase.co";
@@ -24,12 +23,6 @@ async function sbFn(name, body) {
   const res = await fetch(`${SUPABASE_URL}/functions/v1/${name}`, { method: "POST", headers: sbHeaders, body: JSON.stringify(body) });
   if (!res.ok) throw new Error(await res.text());
   return res.json();
-}
-async function sbPatch(path, body) {
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-    method: "PATCH", headers: { ...sbHeaders, "Prefer": "return=minimal" }, body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(await res.text());
 }
 
 // ── STYLES ────────────────────────────────────────────────────────────────────
@@ -80,7 +73,7 @@ function Shell({ name, children }) {
 // ── MAIN ──────────────────────────────────────────────────────────────────────
 export default function Done() {
   const who = (new URLSearchParams(window.location.search).get("who") || "").toLowerCase().trim();
-  const NAMES = { sean: "Sean", mikey: "Mikey", nick: "Nick", ben: "Ben" };
+  const NAMES = { sean: "Sean", nick: "Nick", ben: "Ben" };
   const valid = who in NAMES;
   const name = NAMES[who] || "";
   const today = useMemo(() => todayISO(), []);
@@ -108,23 +101,17 @@ export default function Done() {
   useEffect(() => { load(); }, [load]);
   useEffect(() => { const t = setInterval(load, 60000); return () => clearInterval(t); }, [load]);
 
-  // [worked_by value, button label] — the value must match a lumpers.full_name
-  // (case-insensitive) so finish-container can resolve the worker's pay record.
-  const CREW = [["sean", "Sean"], ["michael-angelo bonomo", "Mikey"], ["nick", "Nick"], ["ben", "Ben"]];
+  const CREW = ["Sean", "Nick", "Ben"];
   const LOADS = [["standard", "Standard"], ["highcube_tipped_mixed", "Highcube / Tipped / Mixed"], ["fully_tipped_mixed", "Fully Tipped / Mixed"]];
   const WEIGHTS = [["standard", "Standard"], ["heavy", "Heavy 45lb+"], ["super_heavy", "Super Heavy 100lb+"]];
-
-  // who slug → default worked_by value (must match a lumpers.full_name, see CREW)
-  const WHO_TO_WORKED_BY = { sean: "sean", mikey: "michael-angelo bonomo", nick: "nick", ben: "ben" };
 
   const openFinish = (r) => {
     setErr("");
     setForm({
-      worked_by: (r.worked_by || WHO_TO_WORKED_BY[who] || "sean").toLowerCase(),
+      worked_by: (r.worked_by || "sean").toLowerCase(),
       piece_count: String(r.piece_count ?? ""),
       load_type: "standard", product_weight: "standard",
       sku_count: "", wait_minutes: "", wait_cause: "", was_cancelled: false, notes: "",
-      photo_path: "",
       showExceptions: false,
     });
     setOpenId(r.id);
@@ -133,11 +120,6 @@ export default function Done() {
 
   const submitFinish = async (r) => {
     if (!form.piece_count || parseInt(form.piece_count) <= 0) { setErr("Enter the final piece count."); return; }
-    // No empty container to photograph on a same-day cancellation
-    if (!form.photo_path && !form.was_cancelled) {
-      setErr("Take a photo of the empty container first — the invoice can't be sent without it.");
-      return;
-    }
     setBusyId(r.id); setErr("");
     try {
       await sbFn("finish-container", {
@@ -152,14 +134,6 @@ export default function Done() {
         was_cancelled: !!form.was_cancelled,
         notes: form.notes || null,
       });
-      // Link the photo to the job sheet finish-container just created
-      // (best-effort — the photo itself is already in storage).
-      if (form.photo_path && r.container_number) {
-        try {
-          const js = await sbGet(`job_sheets?container_number=eq.${encodeURIComponent(r.container_number)}&order=created_at.desc&limit=1&select=id`);
-          if (js?.[0]?.id) await sbPatch(`job_sheets?id=eq.${js[0].id}`, { empty_container_photo_path: form.photo_path });
-        } catch { /* don't block completion on the link */ }
-      }
       setOpenId(null);
       await load();
     } catch { setErr("Couldn't finish that container. Try again."); }
@@ -175,7 +149,7 @@ export default function Done() {
         <div style={{ background: CARD, border: `1px solid ${BORDER}`, borderRadius: 10, padding: 24, marginTop: 40, textAlign: "center" }}>
           <div style={{ fontSize: 15, fontWeight: 800, color: TEXT, marginBottom: 8 }}>Wrong link</div>
           <div style={{ fontSize: 12, color: MUTED, lineHeight: 1.6 }}>
-            Use your personal link. It should end in <span style={{ color: GOLD }}>?who=sean</span>, <span style={{ color: GOLD }}>?who=mikey</span>, <span style={{ color: GOLD }}>?who=nick</span>, or <span style={{ color: GOLD }}>?who=ben</span>. Text Michael if you don't have it.
+            Use your personal link. It should end in <span style={{ color: GOLD }}>?who=sean</span>, <span style={{ color: GOLD }}>?who=nick</span>, or <span style={{ color: GOLD }}>?who=ben</span>. Text Michael if you don't have it.
           </div>
         </div>
       </Shell>
@@ -245,13 +219,13 @@ export default function Done() {
                   <div style={{ marginTop: 6, borderTop: `1px solid ${BORDER}`, paddingTop: 12 }}>
                     <div style={{ fontSize: 9, fontWeight: 700, color: MUTED, letterSpacing: "0.12em", marginBottom: 5 }}>WORKED BY</div>
                     <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
-                      {CREW.map(([v, l]) => {
-                        const active = form.worked_by === v;
+                      {CREW.map(n => {
+                        const active = form.worked_by === n.toLowerCase();
                         return (
-                          <button key={v} onClick={() => setF("worked_by", v)}
+                          <button key={n} onClick={() => setF("worked_by", n.toLowerCase())}
                             style={{ flex: 1, padding: "9px 0", borderRadius: 6, fontSize: 12, fontWeight: 800,
                               border: `1px solid ${active ? GOLD : BORDER}`, background: active ? "#c9a84c22" : "#080706",
-                              color: active ? GOLD : MUTED, cursor: "pointer", fontFamily: "'Barlow', sans-serif" }}>{l}</button>
+                              color: active ? GOLD : MUTED, cursor: "pointer", fontFamily: "'Barlow', sans-serif" }}>{n}</button>
                         );
                       })}
                     </div>
@@ -310,15 +284,6 @@ export default function Done() {
                           style={{ width: "100%", boxSizing: "border-box", background: "#080706", border: `1px solid ${BORDER}`, borderRadius: 6, padding: "10px 12px", color: TEXT, fontSize: 13, fontFamily: "'Barlow', sans-serif" }} />
                       </div>
                     )}
-
-                    <div style={{ fontSize: 9, fontWeight: 700, color: MUTED, letterSpacing: "0.12em", marginBottom: 5 }}>
-                      EMPTY CONTAINER PHOTO{form.was_cancelled ? " (NOT NEEDED — CANCELLED)" : " (REQUIRED)"}
-                    </div>
-                    <EmptyContainerPhoto
-                      path={form.photo_path}
-                      onChange={v => setF("photo_path", v)}
-                      containerNumber={r.container_number}
-                    />
 
                     <div style={{ display: "flex", gap: 8 }}>
                       <button onClick={() => setOpenId(null)} disabled={busy}
