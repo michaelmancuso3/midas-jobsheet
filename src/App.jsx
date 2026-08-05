@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from "react";
+import EmptyContainerPhoto from "./EmptyContainerPhoto.jsx";
 
 // ── CONFIG ────────────────────────────────────────────────────────────────────
 const SUPABASE_URL = "https://ektichcptphekmkhibde.supabase.co";
@@ -278,6 +279,8 @@ export default function JobSheet() {
     wasCancelled: "no",
     // Discrepancies
     hasDiscrepancy: "no", discrepancyNotes: "",
+    // Empty container photo (storage path in container-photos bucket)
+    emptyPhotoPath: "",
     // Sign off
     supervisorName: "", supervisorSignature: "", lumperSignature: "",
     notes: "",
@@ -369,6 +372,8 @@ export default function JobSheet() {
     if (!sheet.pieceCount)        e.pieceCount = true;
     if (!sheet.lumperNames)       e.lumperNames = true;
     if (sheet.hasWaitTime === "yes" && !sheet.waitCause) e.waitCause = true;
+    // No empty container to photograph on a same-day cancellation
+    if (sheet.wasCancelled !== "yes" && !sheet.emptyPhotoPath) e.emptyPhotoPath = true;
     setErrors(e);
     return Object.keys(e).length === 0;
   };
@@ -384,6 +389,10 @@ export default function JobSheet() {
 
   const handleSubmit = async () => {
     if (!validateSign()) return;
+    if (sheet.wasCancelled !== "yes" && !sheet.emptyPhotoPath) {
+      alert("Upload a photo of the empty container before submitting — the invoice can't be sent without it.");
+      return;
+    }
     setSubmitting(true);
     try {
       await supabase.insert("job_sheets", {
@@ -411,6 +420,7 @@ export default function JobSheet() {
         supervisor_signature: sheet.supervisorSignature,
         lumper_signature: sheet.lumperSignature,
         notes: sheet.notes,
+        empty_container_photo_path: sheet.emptyPhotoPath || null,
         // Calculated invoice fields
         base_charge: calc.baseCharge,
         accessorial_charge: calc.accessorials,
@@ -552,7 +562,7 @@ export default function JobSheet() {
           <strong style={{ color: GOLD }}>{sheet.pieceCount}</strong> pieces confirmed<br />
           Invoice total: <strong style={{ color: GOLD }}>${calc.total.toFixed(2)}</strong>
         </div>
-        <button onClick={() => { setStep(0); setSheet({ clientName:"",facilityAddress:"",jobDate:new Date().toISOString().split("T")[0],crewStartTime:"",crewEndTime:"",containerNumber:"",probillNumber:"",pieceCount:"",skuCount:"10",loadType:"standard",productWeight:"standard",isWeekend:"no",lumperCount:"2",lumperNames:"",hasWaitTime:"no",waitMinutes:"0",waitCause:"",wasCancelled:"no",hasDiscrepancy:"no",discrepancyNotes:"",supervisorName:"",supervisorSignature:"",lumperSignature:"",notes:"" }); setErrors({}); }}
+        <button onClick={() => { setStep(0); setSheet({ clientName:"",facilityAddress:"",jobDate:new Date().toISOString().split("T")[0],crewStartTime:"",crewEndTime:"",containerNumber:"",probillNumber:"",pieceCount:"",skuCount:"10",loadType:"standard",productWeight:"standard",isWeekend:"no",lumperCount:"2",lumperNames:"",hasWaitTime:"no",waitMinutes:"0",waitCause:"",wasCancelled:"no",hasDiscrepancy:"no",discrepancyNotes:"",emptyPhotoPath:"",supervisorName:"",supervisorSignature:"",lumperSignature:"",notes:"" }); setErrors({}); }}
           style={{ background: GOLD, color: "#050402", border: "none", borderRadius: 5, padding: "12px 28px", fontWeight: 800, fontSize: 13, cursor: "pointer", letterSpacing: "0.1em" }}>
           NEW JOB SHEET
         </button>
@@ -677,6 +687,20 @@ export default function JobSheet() {
                 placeholder="Any other relevant information..."
                 style={{ ...inp(false), resize: "vertical", minHeight: 60, lineHeight: 1.6 }} />
             </Field>
+          </div>
+
+          <div style={section}>
+            <div style={sectionTitle}>📸 EMPTY CONTAINER PHOTO{sheet.wasCancelled === "yes" ? "" : " *"}</div>
+            <div style={{ fontSize: 11, color: MUTED, marginBottom: 12, lineHeight: 1.6 }}>
+              Take a photo of the empty container before leaving the dock. The invoice can't be sent without it.
+              {sheet.wasCancelled === "yes" && " Not required for a same-day cancellation."}
+            </div>
+            <EmptyContainerPhoto
+              path={sheet.emptyPhotoPath}
+              onChange={set("emptyPhotoPath")}
+              containerNumber={sheet.containerNumber}
+              err={errors.emptyPhotoPath}
+            />
           </div>
 
           <button onClick={() => { if (validate()) setStep(1); }}
