@@ -80,10 +80,44 @@ function Shell({ name, children }) {
 // ── MAIN ──────────────────────────────────────────────────────────────────────
 export default function Done() {
   const who = (new URLSearchParams(window.location.search).get("who") || "").toLowerCase().trim();
-  const NAMES = { sean: "Sean", mikey: "Mikey", nick: "Nick", ben: "Ben" };
-  const valid = who in NAMES;
-  const name = NAMES[who] || "";
   const today = useMemo(() => todayISO(), []);
+
+  // crew comes from the database — adding a lumper is a row in lumper_handles,
+  // never an edit here. null = still loading, [] = load failed or came back empty.
+  const [crew, setCrew] = useState(null);
+  const [crewFailed, setCrewFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const data = await sbGet(
+          `lumper_handles?active=eq.true&order=sort_order.asc,handle.asc&select=handle,display_name,worked_by`
+        );
+        if (cancelled) return;
+        if (!Array.isArray(data) || data.length === 0) { setCrewFailed(true); setCrew([]); return; }
+        setCrew(data);
+      } catch { if (!cancelled) { setCrewFailed(true); setCrew([]); } }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  // handle → display name
+  const NAMES = useMemo(() => Object.fromEntries(
+    (crew || []).map(c => [String(c.handle || "").toLowerCase(), c.display_name || c.handle])
+  ), [crew]);
+  // [worked_by value, button label] — the value must match a lumpers.full_name
+  // (case-insensitive) so finish-container can resolve the worker's pay record.
+  const CREW = useMemo(() => (crew || []).map(
+    c => [String(c.worked_by || "").toLowerCase(), c.display_name || c.handle]
+  ), [crew]);
+  // who slug → default worked_by value (must match a lumpers.full_name, see CREW)
+  const WHO_TO_WORKED_BY = useMemo(() => Object.fromEntries(
+    (crew || []).map(c => [String(c.handle || "").toLowerCase(), String(c.worked_by || "").toLowerCase()])
+  ), [crew]);
+
+  const valid = crew !== null && who in NAMES;
+  const name = NAMES[who] || "";
 
   const [rows, setRows] = useState(null);
   const [busyId, setBusyId] = useState(null);
@@ -108,19 +142,13 @@ export default function Done() {
   useEffect(() => { load(); }, [load]);
   useEffect(() => { const t = setInterval(load, 60000); return () => clearInterval(t); }, [load]);
 
-  // [worked_by value, button label] — the value must match a lumpers.full_name
-  // (case-insensitive) so finish-container can resolve the worker's pay record.
-  const CREW = [["sean", "Sean"], ["michael-angelo bonomo", "Mikey"], ["nick", "Nick"], ["ben", "Ben"]];
   const LOADS = [["standard", "Standard"], ["highcube_tipped_mixed", "Highcube / Tipped / Mixed"], ["fully_tipped_mixed", "Fully Tipped / Mixed"]];
   const WEIGHTS = [["standard", "Standard"], ["heavy", "Heavy 45lb+"], ["super_heavy", "Super Heavy 100lb+"]];
-
-  // who slug → default worked_by value (must match a lumpers.full_name, see CREW)
-  const WHO_TO_WORKED_BY = { sean: "sean", mikey: "michael-angelo bonomo", nick: "nick", ben: "ben" };
 
   const openFinish = (r) => {
     setErr("");
     setForm({
-      worked_by: (r.worked_by || WHO_TO_WORKED_BY[who] || "sean").toLowerCase(),
+      worked_by: (r.worked_by || WHO_TO_WORKED_BY[who] || "").toLowerCase(),
       piece_count: String(r.piece_count ?? ""),
       load_type: "standard", product_weight: "standard",
       sku_count: "", wait_minutes: "", wait_cause: "", was_cancelled: false, notes: "",
@@ -169,13 +197,39 @@ export default function Done() {
   // hooks must run before any early return — groups uses useMemo internally
   const groups = useMemoGroups(rows);
 
+  // A failed crew fetch must never look like "Wrong link" — that reads as being fired.
+  if (crewFailed) {
+    return (
+      <Shell name="">
+        <div style={{ background: CARD, border: `1px solid ${BORDER}`, borderRadius: 10, padding: 24, marginTop: 40, textAlign: "center" }}>
+          <div style={{ fontSize: 15, fontWeight: 800, color: TEXT, marginBottom: 8 }}>Couldn't load the crew list</div>
+          <div style={{ fontSize: 12, color: MUTED, lineHeight: 1.6 }}>
+            Your link is fine — the app just couldn't reach the server. Pull to refresh. Text Michael if it keeps happening.
+          </div>
+        </div>
+      </Shell>
+    );
+  }
+
+  if (crew === null) {
+    return <Shell name=""><div style={{ color: MUTED, fontSize: 12 }}>Loading…</div></Shell>;
+  }
+
   if (!valid) {
+    const handles = Object.keys(NAMES);
     return (
       <Shell name="">
         <div style={{ background: CARD, border: `1px solid ${BORDER}`, borderRadius: 10, padding: 24, marginTop: 40, textAlign: "center" }}>
           <div style={{ fontSize: 15, fontWeight: 800, color: TEXT, marginBottom: 8 }}>Wrong link</div>
           <div style={{ fontSize: 12, color: MUTED, lineHeight: 1.6 }}>
-            Use your personal link. It should end in <span style={{ color: GOLD }}>?who=sean</span>, <span style={{ color: GOLD }}>?who=mikey</span>, <span style={{ color: GOLD }}>?who=nick</span>, or <span style={{ color: GOLD }}>?who=ben</span>. Text Michael if you don't have it.
+            Use your personal link. It should end in{" "}
+            {handles.map((h, i) => (
+              <span key={h}>
+                {i > 0 && (i === handles.length - 1 ? (handles.length > 2 ? ", or " : " or ") : ", ")}
+                <span style={{ color: GOLD, whiteSpace: "nowrap" }}>?who={h}</span>
+              </span>
+            ))}
+            . Text Michael if you don't have it.
           </div>
         </div>
       </Shell>
