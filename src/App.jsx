@@ -23,8 +23,44 @@ const supabase = {
 };
 
 // ── RATE CALCULATOR ───────────────────────────────────────────────────────────
+const CANCEL_FEE = 120;
+
 function calcInvoice(sheet) {
   const pieces = parseInt(sheet.pieceCount) || 0;
+
+  // SAME-DAY CANCELLATION BILLS THE FLAT FEE AND NOTHING ELSE (2026-09-13).
+  //
+  // No container was unloaded, so there is no base rate to charge, no
+  // accessorials to apply, no SKUs counted, no wait time billed, and the
+  // weekend multiplier has nothing to multiply. $120 + HST = $135.60, full stop.
+  //
+  // AN EARLY RETURN IS THE MECHANISM, deliberately. The previous version added
+  // the fee to the subtotal alongside every other charge:
+  //   subtotal = baseCharge + accessorials + skuCharge + waitCharge + cancelCharge
+  // which billed a cancelled container the FULL completed-container price plus
+  // $120 on top. That put $463.30 on the books against a correct $135.60, three
+  // times, on real invoices to Proactive. Returning here means nothing
+  // downstream can reach the subtotal at all - a guard that merely zeroed the
+  // parts would be one edit away from the same bug.
+  //
+  // NOTE THE PREDICATE. finish-container v13 in Supabase is the canonical
+  // implementation and tests `o.was_cancelled === true` - a boolean, snake_case,
+  // straight off the database row. This file's sheet object uses camelCase
+  // strings from the form, so the test must be `sheet.wasCancelled === "yes"`.
+  // Copying the edge function's predicate verbatim would make this guard never
+  // fire, and it would fail SILENTLY: the screen would look fixed and the
+  // invoice would still be wrong.
+  if (sheet.wasCancelled === "yes") {
+    const subtotal = CANCEL_FEE;
+    const hst = Math.round(subtotal * 0.13 * 100) / 100;
+    const total = Math.round((subtotal + hst) * 100) / 100;
+    return {
+      base: 0, baseCharge: 0, accessorials: 0, skuCharge: 0, waitCharge: 0,
+      cancelCharge: CANCEL_FEE, subtotal, hst, total, pieces,
+      accessorialList: [], waitHours: 0, cancelled: true,
+    };
+  }
+
   let base = 0;
   if      (pieces <= 1699)  base = 210;
   else if (pieces <= 1849)  base = 235;
@@ -54,8 +90,11 @@ function calcInvoice(sheet) {
   const billableWaitHrs = Math.max(0, (waitMins - 60) / 60);
   const waitCharge = Math.round(billableWaitHrs * 30 * lumpers * 100) / 100;
 
-  // Cancellation
-  const cancelCharge = sheet.wasCancelled === "yes" ? 120 : 0;
+  // Cancellation is handled by the early return at the top of this function, so
+  // this is always 0 by the time execution reaches here. Kept, rather than
+  // deleted, because `cancelCharge` is part of the return shape every caller
+  // reads - see the job_sheets insert and the invoice breakdown below.
+  const cancelCharge = 0;
 
   const subtotal = baseCharge + accessorials + skuCharge + waitCharge + cancelCharge;
   const hst = Math.round(subtotal * 0.13 * 100) / 100;
@@ -69,7 +108,7 @@ function calcInvoice(sheet) {
   if (sheet.productWeight === "super_heavy") accessorialList.push("Super Heavy 100lbs+ (+$110)");
   if (extraSKUs > 0) accessorialList.push(`Extra SKUs: ${extraSKUs} × $15`);
   if (sheet.isWeekend === "yes") accessorialList.push("Weekend / Holiday rate (1.5×)");
-  if (sheet.wasCancelled === "yes") accessorialList.push("Same-day cancellation fee ($120)");
+  // No cancellation entry here either: a cancelled sheet returned above.
 
   return { base, baseCharge, accessorials, skuCharge, waitCharge, cancelCharge, subtotal, hst, total, pieces, accessorialList, waitHours: billableWaitHrs };
 }
