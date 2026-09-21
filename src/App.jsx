@@ -122,6 +122,48 @@ const TEXT  = "#f0ead6";
 const MUTED = "#a89878";
 const ERROR = "#f87171";
 
+// ── THE JOB DATE RULE (2026-09-20) ──────────────────────────────────────────
+//
+// A job sheet records work that has ALREADY HAPPENED, so its date can never be
+// in the future. On 2026-09-19 TEMU7034292 was completed and entered as
+// 2026-09-26 because the booking form refused a past date - a workaround that
+// cost two things silently: the $395 fell outside month-to-date revenue, which
+// runs from the 1st to TODAY, and the container landed in the pay week
+// beginning 2026-09-26 instead of 2026-09-19.
+//
+// So: back-dating is ALLOWED, up to 14 days, because a sheet written on Monday
+// for Saturday's container is normal. A future date is REFUSED outright.
+//
+// The refusal matters more than the allowance. Back-dating too far is a typo
+// somebody notices; a future date is invisible until a month-end figure is
+// quietly short.
+const BACKDATE_DAYS = 14;
+
+/** Today in Toronto as YYYY-MM-DD. The crew's phone may be on any timezone. */
+function todayLocalIso() {
+  return new Date(new Date().toLocaleString("en-US", { timeZone: "America/Toronto" }))
+    .toLocaleDateString("en-CA");
+}
+
+function earliestJobDateIso() {
+  const d = new Date(`${todayLocalIso()}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - BACKDATE_DAYS);
+  return d.toISOString().slice(0, 10);
+}
+
+/** null when the date is fine, otherwise the sentence to show under the field. */
+function jobDateError(value) {
+  if (!value) return true;
+  const today = todayLocalIso();
+  if (value > today) {
+    return "Job date can't be in the future. Use the date the container was completed.";
+  }
+  if (value < earliestJobDateIso()) {
+    return `Job date is more than ${BACKDATE_DAYS} days ago. Check it, or ask Michael to enter it.`;
+  }
+  return null;
+}
+
 const inp = (err) => ({
   width: "100%", background: "#080706", border: `1px solid ${err ? ERROR : BORDER}`,
   borderRadius: 5, padding: "10px 12px", color: TEXT, fontSize: 13,
@@ -141,12 +183,16 @@ function Field({ label, children }) {
   );
 }
 
-function Input({ label, value, onChange, type = "text", placeholder = "", required, err }) {
+function Input({ label, value, onChange, type = "text", placeholder = "", required, err, min, max }) {
   return (
     <Field label={`${label}${required ? " *" : ""}`}>
       <input type={type} value={value} onChange={e => onChange(e.target.value)}
-        placeholder={placeholder} style={inp(err)} />
-      {err && <div style={{ color: ERROR, fontSize: 10, marginTop: 3 }}>Required</div>}
+        placeholder={placeholder} style={inp(err)} min={min} max={max} />
+      {/* A string error is a real sentence and says what is wrong. `true` is
+          the old shape and still means the field is simply empty. */}
+      {err && <div style={{ color: ERROR, fontSize: 10, marginTop: 3 }}>
+        {typeof err === "string" ? err : "Required"}
+      </div>}
     </Field>
   );
 }
@@ -404,7 +450,8 @@ export default function JobSheet() {
     const e = {};
     if (!sheet.clientName)        e.clientName = true;
     if (!sheet.facilityAddress)   e.facilityAddress = true;
-    if (!sheet.jobDate)           e.jobDate = true;
+    const jobDateErr = jobDateError(sheet.jobDate);
+    if (jobDateErr)               e.jobDate = jobDateErr;
     if (!sheet.crewStartTime)     e.crewStartTime = true;
     if (!sheet.containerNumber)   e.containerNumber = true;
     if (!sheet.probillNumber)     e.probillNumber = true;
@@ -661,7 +708,7 @@ export default function JobSheet() {
             <div style={sectionTitle}>📋 JOB INFORMATION</div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
               <Input label="Client Name" value={sheet.clientName} onChange={set("clientName")} required err={errors.clientName} placeholder="Proactive Supply Chain" />
-              <Input label="Job Date" value={sheet.jobDate} onChange={set("jobDate")} type="date" required err={errors.jobDate} />
+              <Input label="Job Date" value={sheet.jobDate} onChange={set("jobDate")} type="date" required err={errors.jobDate} min={earliestJobDateIso()} max={todayLocalIso()} />
             </div>
             <Input label="Facility Address" value={sheet.facilityAddress} onChange={set("facilityAddress")} required err={errors.facilityAddress} placeholder="123 Dock Rd, Brampton ON" />
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
