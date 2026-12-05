@@ -22,6 +22,41 @@ const supabase = {
   }
 };
 
+// ── ONE SHEET PER CONTAINER (2026-12) ───────────────────────────────────────
+// Before a job sheet is inserted, the edge function office-claim-finish claims
+// the container's assignment, the same claim the crew app's finish uses, so a
+// container finished in the crew app (or already sheeted here) cannot be
+// sheeted and invoiced a second time. Rules live server-side:
+//   prepare -> ad_hoc | claimed | override | rework   : go ahead and insert
+//              conflict | rework_exists               : do NOT insert
+//   release -> the insert failed: reopen the container if the sheet didn't land
+// Throws with the server's message on any non-2xx answer.
+async function officeClaim(body) {
+  const res = await fetch(`${SUPABASE_URL}/functions/v1/office-claim-finish`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "apikey": SUPABASE_ANON_KEY,
+      "Authorization": `Bearer ${SUPABASE_ANON_KEY}`,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+/** "Already finished by Anmol on 2026-12-01, invoice MIS-2026-0528." */
+function conflictText(c, container) {
+  const who = c.finished_by || "someone";
+  const when = c.finished_on || "an earlier date";
+  const invoice = c.invoice_number ? `invoice ${c.invoice_number}` : "no invoice on file yet";
+  return c.kind === "rework"
+    ? `A pallet rework sheet for ${container} on ${when} already exists (${who}, ${invoice}).`
+    : `Already finished by ${who} on ${when}, ${invoice}.`;
+}
+const MIN_OVERRIDE_REASON = 10;
+
 // ── RATE CALCULATOR ───────────────────────────────────────────────────────────
 const CANCEL_FEE = 120;
 
@@ -347,6 +382,15 @@ export default function JobSheet() {
   const [checkinSummary, setCheckinSummary] = useState(null); // { lumpers: [...], openCount, earliest, latest }
   const [lastPrefilledForecastId, setLastPrefilledForecastId] = useState(null);
 
+  // One sheet per container. `conflict` is what office-claim-finish reported
+  // ({ kind, finished_by, finished_on, invoice_number }). An unload conflict
+  // can be overridden only with a typed reason, which the server records with
+  // the job sheet; a rework warning only needs acknowledging.
+  const [conflict, setConflict] = useState(null);
+  const [overriding, setOverriding] = useState(false);
+  const [overrideReason, setOverrideReason] = useState("");
+  const [reworkAck, setReworkAck] = useState(false);
+
   const [sheet, setSheet] = useState({
     // Job info
     clientName: "", facilityAddress: "", jobDate: new Date().toISOString().split("T")[0],
@@ -442,9 +486,19 @@ export default function JobSheet() {
     return () => clearTimeout(timer);
   }, [sheet.containerNumber, lastPrefilledForecastId]);
 
+  // A different container, date or job type is a different question.
+  useEffect(() => {
+    setConflict(null);
+    setOverriding(false);
+    setOverrideReason("");
+    setReworkAck(false);
+  }, [sheet.containerNumber, sheet.jobDate, sheet.loadType]);
+
   const set = (k) => (v) => setSheet(prev => ({ ...prev, [k]: v }));
 
   const calc = calcInvoice(sheet);
+  // Submit stays off while a conflict is shown and not yet overridden/acknowledged.
+  const blocked = Boolean(conflict) && !(conflict.kind === "rework" ? reworkAck : overriding);
 
   const validate = () => {
     const e = {};
@@ -479,9 +533,40 @@ export default function JobSheet() {
       alert("Upload a photo of the empty container before submitting — the invoice can't be sent without it.");
       return;
     }
+    const reason = overriding ? overrideReason.trim() : "";
+    if (overriding && reason.length < MIN_OVERRIDE_REASON) {
+      setErrors({ overrideReason: `Give a reason of at least ${MIN_OVERRIDE_REASON} characters.` });
+      return;
+    }
     setSubmitting(true);
+
+    // Claim the container BEFORE anything is created. A new id per attempt:
+    // the server keys the override reason and the release check on it.
+    const sheetId = crypto.randomUUID();
+    let claim;
     try {
+      claim = await officeClaim({
+        action: "prepare", job_sheet_id: sheetId,
+        container_number: sheet.containerNumber, job_date: sheet.jobDate, load_type: sheet.loadType,
+        override_reason: reason || null, rework_ack: reworkAck,
+      });
+    } catch (err) {
+      alert("Could not check this container, so nothing was submitted: " + err.message);
+      setSubmitting(false);
+      return;
+    }
+    if (claim.outcome === "conflict" || claim.outcome === "rework_exists") {
+      setConflict({ kind: claim.kind, ...claim.conflict });
+      setOverriding(false);
+      setReworkAck(false);
+      setSubmitting(false);
+      return;
+    }
+
+    try {
+      let insertErr = null;
       await supabase.insert("job_sheets", {
+        id: sheetId,
         client_name: sheet.clientName,
         facility_address: sheet.facilityAddress,
         job_date: sheet.jobDate,
@@ -518,7 +603,23 @@ export default function JobSheet() {
         total: calc.total,
         invoice_status: "pending",
         created_at: new Date().toISOString(),
-      });
+      }).catch((e) => { insertErr = e; });
+
+      // Same rule as finish-container v19: if the sheet did not land, undo the
+      // claim so the container is open again. If it did land (the request
+      // failed after the insert), carry on as normal.
+      if (insertErr) {
+        const rel = await officeClaim({
+          action: "release", job_sheet_id: sheetId,
+          assignment_id: claim.assignment_id ?? null, completed_at: claim.completed_at ?? null,
+        }).catch(() => null);
+        if (!rel?.sheet_exists) {
+          const state = !claim.assignment_id ? ""
+            : rel?.released ? " The container is still open; you can try again."
+            : " The container could NOT be reopened; it shows as finished with no job sheet.";
+          throw new Error(insertErr.message + state);
+        }
+      }
 
       // Look up client billing email by matching company name
       let clientEmail = "michael@midasindustrialservices.com"; // fallback
@@ -890,17 +991,51 @@ export default function JobSheet() {
             />
           </div>
 
+          {conflict && (
+            <div style={{ ...section, border: `1px solid ${ERROR}80` }}>
+              <div style={{ ...sectionTitle, color: ERROR }}>
+                {conflict.kind === "rework" ? "⚠️ REWORK SHEET ALREADY EXISTS" : "⛔ ALREADY FINISHED, NOT SUBMITTED"}
+              </div>
+              <div style={{ fontSize: 13, color: TEXT, lineHeight: 1.6, marginBottom: 14 }}>
+                {conflictText(conflict, sheet.containerNumber)}
+              </div>
+              {conflict.kind === "rework" ? (
+                !reworkAck && (
+                  <button onClick={() => setReworkAck(true)}
+                    style={{ background: "transparent", color: GOLD, border: `1px solid ${GOLD}`, borderRadius: 6,
+                      padding: "10px 14px", fontWeight: 700, fontSize: 12, cursor: "pointer", letterSpacing: "0.06em" }}>
+                    This is a separate rework job: submit it anyway
+                  </button>
+                )
+              ) : !overriding ? (
+                <button onClick={() => setOverriding(true)}
+                  style={{ background: "transparent", color: GOLD, border: `1px solid ${GOLD}`, borderRadius: 6,
+                    padding: "10px 14px", fontWeight: 700, fontSize: 12, cursor: "pointer", letterSpacing: "0.06em" }}>
+                  Create another job sheet anyway
+                </button>
+              ) : (
+                <Field label="Reason for another job sheet * (recorded with the job sheet)">
+                  <textarea value={overrideReason} onChange={e => setOverrideReason(e.target.value)}
+                    maxLength={500}
+                    placeholder="e.g. Crew went back on Dec 3 for the 40 cases left on the dock."
+                    style={{ ...inp(errors.overrideReason), resize: "vertical", minHeight: 70, lineHeight: 1.6 }} />
+                  {errors.overrideReason && <div style={{ color: ERROR, fontSize: 10, marginTop: 3 }}>{errors.overrideReason}</div>}
+                </Field>
+              )}
+            </div>
+          )}
+
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
             <button onClick={() => setStep(1)}
               style={{ background: "transparent", color: MUTED, border: `1px solid ${BORDER}`, borderRadius: 6,
                 padding: "13px 0", fontWeight: 700, fontSize: 13, cursor: "pointer", letterSpacing: "0.08em" }}>
               ← BACK
             </button>
-            <button onClick={handleSubmit} disabled={submitting}
-              style={{ background: submitting ? "#5a4a20" : GOLD, color: "#050402", border: "none", borderRadius: 6,
-                padding: "13px 0", fontWeight: 800, fontSize: 13, cursor: submitting ? "not-allowed" : "pointer",
-                letterSpacing: "0.1em", opacity: submitting ? 0.7 : 1 }}>
-              {submitting ? "SUBMITTING..." : "SUBMIT JOB SHEET ✓"}
+            <button onClick={handleSubmit} disabled={submitting || blocked}
+              style={{ background: submitting || blocked ? "#5a4a20" : GOLD, color: "#050402", border: "none", borderRadius: 6,
+                padding: "13px 0", fontWeight: 800, fontSize: 13, cursor: submitting || blocked ? "not-allowed" : "pointer",
+                letterSpacing: "0.1em", opacity: submitting || blocked ? 0.7 : 1 }}>
+              {submitting ? "SUBMITTING..." : blocked ? "NOT SUBMITTED" : conflict ? "SUBMIT ANOTHER JOB SHEET ✓" : "SUBMIT JOB SHEET ✓"}
             </button>
           </div>
         </>}
