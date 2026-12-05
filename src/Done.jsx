@@ -25,12 +25,6 @@ async function sbFn(name, body) {
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }
-async function sbPatch(path, body) {
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-    method: "PATCH", headers: { ...sbHeaders, "Prefer": "return=minimal" }, body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(await res.text());
-}
 
 // ── STYLES ────────────────────────────────────────────────────────────────────
 const GOLD = "#c9a84c", BG = "#050402", CARD = "#0a0906", BORDER = "#1a1814";
@@ -58,6 +52,15 @@ function dayLabel(jobDate, today) {
 }
 const mapLink = (loc) => `https://maps.google.com/?q=${encodeURIComponent(loc || "")}`;
 const money = (n) => `$${Number(n || 0).toFixed(0)}`;
+// current local time as "HH:MM" — the value <input type="time"> uses
+const nowHHMM = () => { const d = new Date(); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+// minutes from start to finish ("HH:MM" each); a finish earlier than the
+// start wraps past midnight. Must stay in step with finish-container.
+const MAX_SHIFT_MINUTES = 12 * 60;
+const shiftMinutes = (start, end) => {
+  const mins = (t) => +t.slice(0, 2) * 60 + +t.slice(3, 5);
+  return (mins(end) - mins(start) + 1440) % 1440;
+};
 const cleanTime = (t) => { const m = /^(\d{1,2}):(\d{2})/.exec(String(t || "")); return m ? `${m[1].padStart(2,"0")}:${m[2]}` : (t || ""); };
 
 function Shell({ name, children }) {
@@ -153,6 +156,8 @@ export default function Done() {
       load_type: "standard", product_weight: "standard",
       sku_count: "", wait_minutes: "", wait_cause: "", was_cancelled: false, notes: "",
       photo_path: "",
+      crew_start_time: "", crew_end_time: nowHHMM(),
+      has_discrepancy: false, discrepancy_notes: "",
       showExceptions: false,
     });
     setOpenId(r.id);
@@ -161,6 +166,22 @@ export default function Done() {
 
   const submitFinish = async (r) => {
     if (!form.piece_count || parseInt(form.piece_count) <= 0) { setErr("Enter the final piece count."); return; }
+    // Times: not needed for a same-day cancellation (nothing was unloaded)
+    if (!form.was_cancelled) {
+      if (!form.crew_start_time) { setErr("Enter the time you started."); return; }
+      if (!form.crew_end_time) { setErr("Enter the time you finished."); return; }
+    }
+    // A finish earlier than the start means after midnight; reject 12h or more.
+    // Same rule as finish-container.
+    if (form.crew_start_time && form.crew_end_time && shiftMinutes(form.crew_start_time, form.crew_end_time) >= MAX_SHIFT_MINUTES) {
+      setErr("Start to finish is 12 hours or more — check both times.");
+      return;
+    }
+    const discrepancyNote = form.discrepancy_notes.trim();
+    if (form.has_discrepancy && !discrepancyNote) {
+      setErr("Describe the count or damage issue, or switch it back to No.");
+      return;
+    }
     // No empty container to photograph on a same-day cancellation
     if (!form.photo_path && !form.was_cancelled) {
       setErr("Take a photo of the empty container first — the invoice can't be sent without it.");
@@ -168,6 +189,8 @@ export default function Done() {
     }
     setBusyId(r.id); setErr("");
     try {
+      // finish-container writes the photo, times and discrepancy onto the job
+      // sheet it creates (the anon key can't update job_sheets directly).
       await sbFn("finish-container", {
         assignment_id: r.id,
         worked_by: form.worked_by,
@@ -179,15 +202,12 @@ export default function Done() {
         wait_cause: form.wait_cause || null,
         was_cancelled: !!form.was_cancelled,
         notes: form.notes || null,
+        photo_path: form.photo_path || null,
+        crew_start_time: form.crew_start_time || null,
+        crew_end_time: form.crew_end_time || null,
+        has_discrepancy: !!form.has_discrepancy,
+        discrepancy_notes: form.has_discrepancy ? discrepancyNote : null,
       });
-      // Link the photo to the job sheet finish-container just created
-      // (best-effort — the photo itself is already in storage).
-      if (form.photo_path && r.container_number) {
-        try {
-          const js = await sbGet(`job_sheets?container_number=eq.${encodeURIComponent(r.container_number)}&order=created_at.desc&limit=1&select=id`);
-          if (js?.[0]?.id) await sbPatch(`job_sheets?id=eq.${js[0].id}`, { empty_container_photo_path: form.photo_path });
-        } catch { /* don't block completion on the link */ }
-      }
       setOpenId(null);
       await load();
     } catch { setErr("Couldn't finish that container. Try again."); }
@@ -314,6 +334,21 @@ export default function Done() {
                     <input type="number" inputMode="numeric" value={form.piece_count} onChange={e => setF("piece_count", e.target.value)}
                       style={{ width: "100%", boxSizing: "border-box", background: "#080706", border: `1px solid ${BORDER}`, borderRadius: 6, padding: "10px 12px", color: TEXT, fontSize: 14, marginBottom: 12, fontFamily: "'Barlow', sans-serif" }} />
 
+                    {/* Native time pickers: one tap opens the phone's wheel/clock. */}
+                    <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+                      {[["crew_start_time", "STARTED"], ["crew_end_time", "FINISHED"]].map(([k, l]) => (
+                        <label key={k} style={{ flex: 1, display: "block" }}>
+                          <div style={{ fontSize: 9, fontWeight: 700, color: MUTED, letterSpacing: "0.12em", marginBottom: 5 }}>
+                            {l}{form.was_cancelled ? " (OPTIONAL)" : ""}
+                          </div>
+                          <input type="time" value={form[k]} onChange={e => setF(k, e.target.value)}
+                            style={{ width: "100%", boxSizing: "border-box", minHeight: 52, background: "#080706",
+                              border: `1px solid ${!form[k] && !form.was_cancelled ? GOLD + "80" : BORDER}`, borderRadius: 6,
+                              padding: "12px", color: TEXT, fontSize: 18, fontWeight: 700, colorScheme: "dark", fontFamily: "'Barlow', sans-serif" }} />
+                        </label>
+                      ))}
+                    </div>
+
                     <div style={{ fontSize: 9, fontWeight: 700, color: MUTED, letterSpacing: "0.12em", marginBottom: 5 }}>LOAD TYPE</div>
                     <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
                       {LOADS.map(([v, l]) => {
@@ -340,6 +375,31 @@ export default function Done() {
                       })}
                     </div>
 
+                    <div style={{ fontSize: 9, fontWeight: 700, color: MUTED, letterSpacing: "0.12em", marginBottom: 5 }}>COUNT OR DAMAGE ISSUE?</div>
+                    <div style={{ display: "flex", gap: 6, marginBottom: form.has_discrepancy ? 8 : 12 }}>
+                      {[[false, "No"], [true, "Yes"]].map(([v, l]) => {
+                        const active = !!form.has_discrepancy === v;
+                        const tint = v ? ERROR : GOLD;
+                        return (
+                          <button key={l} onClick={() => setF("has_discrepancy", v)}
+                            style={{ flex: 1, padding: "13px 0", borderRadius: 6, fontSize: 14, fontWeight: 800,
+                              border: `1px solid ${active ? tint : BORDER}`, background: active ? tint + "22" : "#080706",
+                              color: active ? tint : MUTED, cursor: "pointer", fontFamily: "'Barlow', sans-serif" }}>{l}</button>
+                        );
+                      })}
+                    </div>
+                    {form.has_discrepancy && (
+                      <div style={{ marginBottom: 12 }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: ERROR, marginBottom: 5 }}>
+                          ⚠ The customer will see this note. Keep it factual.
+                        </div>
+                        <textarea value={form.discrepancy_notes} onChange={e => setF("discrepancy_notes", e.target.value)}
+                          rows={2} maxLength={500} placeholder="e.g. 12 cases short · 3 cartons crushed"
+                          style={{ width: "100%", boxSizing: "border-box", background: "#080706", border: `1px solid ${ERROR}60`, borderRadius: 6,
+                            padding: "12px", color: TEXT, fontSize: 16, resize: "vertical", fontFamily: "'Barlow', sans-serif" }} />
+                      </div>
+                    )}
+
                     {!form.showExceptions && (
                       <button onClick={() => setF("showExceptions", true)}
                         style={{ background: "transparent", border: "none", color: GOLD, fontSize: 12, fontWeight: 700, cursor: "pointer", padding: 0, marginBottom: 12 }}>
@@ -360,7 +420,7 @@ export default function Done() {
                           <input type="checkbox" checked={!!form.was_cancelled} onChange={e => setF("was_cancelled", e.target.checked)} />
                           Same-day cancellation
                         </label>
-                        <input type="text" value={form.notes} onChange={e => setF("notes", e.target.value)} placeholder="Notes (optional)"
+                        <input type="text" value={form.notes} onChange={e => setF("notes", e.target.value)} placeholder="Notes (optional, printed on the invoice)"
                           style={{ width: "100%", boxSizing: "border-box", background: "#080706", border: `1px solid ${BORDER}`, borderRadius: 6, padding: "10px 12px", color: TEXT, fontSize: 13, fontFamily: "'Barlow', sans-serif" }} />
                       </div>
                     )}
