@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import EmptyContainerPhoto from "./EmptyContainerPhoto.jsx";
 
 // ── CONFIG ────────────────────────────────────────────────────────────────────
@@ -20,10 +20,17 @@ async function sbGet(path) {
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }
+// Throws an Error carrying the HTTP status and parsed body, so callers can tell
+// "not on this container" (403) from a failure worth retrying.
 async function sbFn(name, body) {
   const res = await fetch(`${SUPABASE_URL}/functions/v1/${name}`, { method: "POST", headers: sbHeaders, body: JSON.stringify(body) });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const e = new Error(data.error || `HTTP ${res.status}`);
+    e.status = res.status;
+    throw e;
+  }
+  return data;
 }
 
 // ── STYLES ────────────────────────────────────────────────────────────────────
@@ -95,7 +102,7 @@ export default function Done() {
     (async () => {
       try {
         const data = await sbGet(
-          `lumper_handles?active=eq.true&order=sort_order.asc,handle.asc&select=handle,display_name,worked_by`
+          `lumper_handles?active=eq.true&order=sort_order.asc,handle.asc&select=handle,display_name`
         );
         if (cancelled) return;
         if (!Array.isArray(data) || data.length === 0) { setCrewFailed(true); setCrew([]); return; }
@@ -109,49 +116,49 @@ export default function Done() {
   const NAMES = useMemo(() => Object.fromEntries(
     (crew || []).map(c => [String(c.handle || "").toLowerCase(), c.display_name || c.handle])
   ), [crew]);
-  // [worked_by value, button label] — the value must match a lumpers.full_name
-  // (case-insensitive) so finish-container can resolve the worker's pay record.
-  const CREW = useMemo(() => (crew || []).map(
-    c => [String(c.worked_by || "").toLowerCase(), c.display_name || c.handle]
-  ), [crew]);
-  // who slug → default worked_by value (must match a lumpers.full_name, see CREW)
-  const WHO_TO_WORKED_BY = useMemo(() => Object.fromEntries(
-    (crew || []).map(c => [String(c.handle || "").toLowerCase(), String(c.worked_by || "").toLowerCase()])
-  ), [crew]);
-
   const valid = crew !== null && who in NAMES;
   const name = NAMES[who] || "";
 
   const [rows, setRows] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [err, setErr] = useState("");
+  const [notice, setNotice] = useState(""); // neutral news, e.g. a co-worker finished it
   const [openId, setOpenId] = useState(null); // which can's finish form is open
   const [form, setForm] = useState({});
+  // Set synchronously, so two taps in the same frame can't both send a finish.
+  const finishing = useRef(false);
 
   const load = useCallback(async () => {
     if (!valid) return;
     try {
-      // show every UNFINISHED can (any date — so a missed day never vanishes)
-      // plus everything dated today or later
-      const data = await sbGet(
-        `container_assignments?assignee=eq.${who}&or=(completed.eq.false,job_date.gte.${today})` +
-        `&order=job_date.asc,piece_count.desc` +
-        `&select=id,job_date,container_number,piece_count,completed,confirmed,worked_by,container_forecasts(location,scheduled_time)`
-      );
+      // Every container this person is on — assigned to them OR on its crew in
+      // the Command Centre — via crew_containers: every UNFINISHED can (any
+      // date, so a missed day never vanishes) plus everything dated today or
+      // later; cancelled ones hidden.
+      const data = await sbRpc("crew_containers", { p_handle: who });
       setRows(data);
     } catch { setErr("Couldn't load your jobs — pull to refresh."); }
-  }, [who, valid, today]);
+  }, [who, valid]);
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => { const t = setInterval(load, 60000); return () => clearInterval(t); }, [load]);
+
+  // Somebody else on the crew finished the container whose form is open here:
+  // close it as done, not as an error.
+  useEffect(() => {
+    const r = openId && (rows || []).find(x => x.id === openId);
+    if (r && r.completed) {
+      setOpenId(null);
+      setNotice(`${r.container_number || "That container"}: already finished by ${r.finished_by_name || "someone on your crew"}.`);
+    }
+  }, [rows, openId]);
 
   const LOADS = [["standard", "Standard"], ["highcube_tipped_mixed", "Highcube / Tipped / Mixed"], ["fully_tipped_mixed", "Fully Tipped / Mixed"]];
   const WEIGHTS = [["standard", "Standard"], ["heavy", "Heavy 45lb+"], ["super_heavy", "Super Heavy 100lb+"]];
 
   const openFinish = (r) => {
-    setErr("");
+    setErr(""); setNotice("");
     setForm({
-      worked_by: (r.worked_by || WHO_TO_WORKED_BY[who] || "").toLowerCase(),
       piece_count: String(r.piece_count ?? ""),
       load_type: "standard", product_weight: "standard",
       sku_count: "", wait_minutes: "", wait_cause: "", was_cancelled: false, notes: "",
@@ -165,6 +172,7 @@ export default function Done() {
   const setF = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
 
   const submitFinish = async (r) => {
+    if (finishing.current) return; // one finish request at a time
     if (!form.piece_count || parseInt(form.piece_count) <= 0) { setErr("Enter the final piece count."); return; }
     // Times: not needed for a same-day cancellation (nothing was unloaded)
     if (!form.was_cancelled) {
@@ -187,13 +195,16 @@ export default function Done() {
       setErr("Take a photo of the empty container first — the invoice can't be sent without it.");
       return;
     }
-    setBusyId(r.id); setErr("");
+    finishing.current = true;
+    setBusyId(r.id); setErr(""); setNotice("");
     try {
       // finish-container writes the photo, times and discrepancy onto the job
       // sheet it creates (the anon key can't update job_sheets directly).
-      await sbFn("finish-container", {
+      // finished_by: anyone on the container may finish it, once. Who did the
+      // work for pay is the Command Centre's assignment, not this form.
+      const res = await sbFn("finish-container", {
         assignment_id: r.id,
-        worked_by: form.worked_by,
+        finished_by: who,
         piece_count: parseInt(form.piece_count) || 0,
         load_type: form.load_type,
         product_weight: form.product_weight,
@@ -209,9 +220,16 @@ export default function Done() {
         discrepancy_notes: form.has_discrepancy ? discrepancyNote : null,
       });
       setOpenId(null);
+      // First finish wins. Losing the race is not an error: the container is done.
+      if (res?.already_finished) {
+        setNotice(`${r.container_number || "That container"}: already finished by ${res.finished_by_name || "someone on your crew"}.`);
+      }
       await load();
-    } catch { setErr("Couldn't finish that container. Try again."); }
-    finally { setBusyId(null); }
+    } catch (e) {
+      if (e?.status === 403) setErr("You're no longer on this container's crew. Pull to refresh, or text Michael.");
+      else setErr("Couldn't finish that container. Try again.");
+    }
+    finally { finishing.current = false; setBusyId(null); }
   };
 
   // hooks must run before any early return — groups uses useMemo internally
@@ -269,6 +287,7 @@ export default function Done() {
       </div>
 
       {err && <div style={{ background: "#1a0a0a", border: `1px solid ${ERROR}40`, borderRadius: 6, padding: 10, marginBottom: 12, color: ERROR, fontSize: 12 }}>{err}</div>}
+      {notice && <div style={{ background: "#0a1a0a", border: `1px solid ${SUCCESS}40`, borderRadius: 6, padding: 10, marginBottom: 12, color: SUCCESS, fontSize: 12 }}>✓ {notice}</div>}
 
       {rows === null && <div style={{ color: MUTED, fontSize: 12 }}>Loading…</div>}
       {rows !== null && rows.length === 0 && (
@@ -283,8 +302,8 @@ export default function Done() {
             {dayLabel(g.date, today)} <span style={{ color: MUTED, marginLeft: 6 }}>· {g.items.length} can{g.items.length === 1 ? "" : "s"}</span>
           </div>
           {g.items.map(r => {
-            const fc = r.container_forecasts || {};
             const done = r.completed, busy = busyId === r.id;
+            const others = Array.isArray(r.with_names) ? r.with_names : [];
             return (
               <div key={r.id} style={{
                 background: done ? "#0c0c0a" : CARD,
@@ -297,14 +316,19 @@ export default function Done() {
                   </div>
                 </div>
                 <div style={{ fontSize: 12, color: MUTED, marginBottom: 4 }}>
-                  {cleanTime(fc.scheduled_time) && <span style={{ color: TEXT }}>{cleanTime(fc.scheduled_time)} · </span>}
+                  {cleanTime(r.scheduled_time) && <span style={{ color: TEXT }}>{cleanTime(r.scheduled_time)} · </span>}
                   {r.piece_count} pcs
                   {r.confirmed && <span style={{ color: SUCCESS, marginLeft: 8, fontWeight: 700 }}>✓ CONFIRMED</span>}
                 </div>
-                {fc.location && (
-                  <a href={mapLink(fc.location)} target="_blank" rel="noreferrer"
+                {others.length > 0 && (
+                  <div style={{ fontSize: 12, color: TEXT, marginBottom: 4 }}>
+                    <span style={{ color: MUTED }}>With: </span>{others.join(", ")}
+                  </div>
+                )}
+                {r.location && (
+                  <a href={mapLink(r.location)} target="_blank" rel="noreferrer"
                     style={{ fontSize: 12, color: GOLD, textDecoration: "none", display: "block", marginBottom: 12 }}>
-                    📍 {fc.location}
+                    📍 {r.location}
                   </a>
                 )}
                 {!done && openId !== r.id && (
@@ -317,19 +341,6 @@ export default function Done() {
                 )}
                 {!done && openId === r.id && (
                   <div style={{ marginTop: 6, borderTop: `1px solid ${BORDER}`, paddingTop: 12 }}>
-                    <div style={{ fontSize: 9, fontWeight: 700, color: MUTED, letterSpacing: "0.12em", marginBottom: 5 }}>WORKED BY</div>
-                    <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
-                      {CREW.map(([v, l]) => {
-                        const active = form.worked_by === v;
-                        return (
-                          <button key={v} onClick={() => setF("worked_by", v)}
-                            style={{ flex: 1, padding: "9px 0", borderRadius: 6, fontSize: 12, fontWeight: 800,
-                              border: `1px solid ${active ? GOLD : BORDER}`, background: active ? "#c9a84c22" : "#080706",
-                              color: active ? GOLD : MUTED, cursor: "pointer", fontFamily: "'Barlow', sans-serif" }}>{l}</button>
-                        );
-                      })}
-                    </div>
-
                     <div style={{ fontSize: 9, fontWeight: 700, color: MUTED, letterSpacing: "0.12em", marginBottom: 5 }}>FINAL PIECE COUNT</div>
                     <input type="number" inputMode="numeric" value={form.piece_count} onChange={e => setF("piece_count", e.target.value)}
                       style={{ width: "100%", boxSizing: "border-box", background: "#080706", border: `1px solid ${BORDER}`, borderRadius: 6, padding: "10px 12px", color: TEXT, fontSize: 14, marginBottom: 12, fontFamily: "'Barlow', sans-serif" }} />
@@ -446,7 +457,11 @@ export default function Done() {
                     </div>
                   </div>
                 )}
-                {done && <div style={{ fontSize: 11, color: SUCCESS, fontWeight: 700, letterSpacing: "0.1em" }}>✓ DONE</div>}
+                {done && (
+                  <div style={{ fontSize: 11, color: SUCCESS, fontWeight: 700, letterSpacing: "0.1em" }}>
+                    ✓ DONE{r.finished_by_name ? ` · FINISHED BY ${r.finished_by_name.toUpperCase()}` : ""}
+                  </div>
+                )}
               </div>
             );
           })}
